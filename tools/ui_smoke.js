@@ -795,8 +795,8 @@ function rect(page, selector) {
           statusState: document.getElementById('autostart-status').getAttribute('data-state')
         };
       });
-      eq(groups.count, 5, '抽屉应分为 5 个设置分组（启动/外观/提醒/面板/关于）');
-      eq(groups.legends.join(','), '启动,外观,提醒,面板,关于', '设置分组 legend 文案/顺序');
+      eq(groups.count, 6, '抽屉应分为 6 个设置分组（启动/外观/提醒/采集/面板/关于）');
+      eq(groups.legends.join(','), '启动,外观,提醒,采集,面板,关于', '设置分组 legend 文案/顺序');
       eq(groups.autostartType, 'checkbox', '自启开关底层应为原生 checkbox');
       includes(groups.autostartLabel, '开机静默启动', '自启开关 label 文案');
       eq(groups.opacityType, 'range', '不透明度应为 range 滑块');
@@ -1188,6 +1188,78 @@ function rect(page, selector) {
     }
   });
 
+  /* ============ S7. F-09 轮询档位（原 S6 是 reduced-transparency） ============ */
+  await test('S7 F-09 轮询档位：标准/省电/实时、电源门控、collector set', async () => {
+    const page = await openPage('?mock&freeze&effects=css');
+    try {
+      await waitIntroDone(page);
+      await page.click('#btn-settings');
+      await page.waitForSelector('#drawer.is-open', { timeout: 2000 });
+      const initial = await page.evaluate(() => ({
+        checked: document.getElementById('set-profile-standard').checked,
+        liveDisabled: document.getElementById('set-profile-live').disabled,
+        note: document.getElementById('profile-note').textContent,
+        acNote: document.getElementById('profile-ac-note').hidden
+      }));
+      eq(initial.checked, true, '默认应为标准档');
+      eq(initial.liveDisabled, false, '接通电源时实时档应可选');
+      eq(initial.acNote, true, '接通电源时不应提示电池降级');
+      includes(initial.note, '鼠标 5 秒', '标准档应显示鼠标 5 秒');
+      includes(initial.note, '全量对齐 30 秒', '标准档全量对齐应为 30 秒');
+
+      await page.click('label.segment-item:has(#set-profile-saver)');
+      await page.waitForFunction(() => {
+        return window.__pbBridge.calls.some(function (c) {
+          return c.cmd === 'collector_send' && c.args && c.args.line && c.args.line.indexOf('"poll_profile"') >= 0;
+        });
+      }, null, { timeout: 2000 });
+      const saver = await page.evaluate(() => {
+        const call = window.__pbBridge.calls.filter(function (c) {
+          return c.cmd === 'collector_send' && c.args && c.args.line && c.args.line.indexOf('poll_profile') >= 0;
+        }).pop();
+        return {
+          line: call ? call.args.line : '',
+          note: document.getElementById('profile-note').textContent,
+          checked: document.getElementById('set-profile-saver').checked,
+          scale: window.__pbDebug.pollScale
+        };
+      });
+      includes(saver.line, '"field":"poll_profile"', '应向 collector 发送 poll_profile');
+      includes(saver.line, '"value":"saver"', '省电档的 set 值应为 saver');
+      eq(saver.checked, true, '省电档应被选中');
+      includes(saver.note, '鼠标 10 秒', '省电档鼠标间隔应翻倍为 10 秒');
+      includes(saver.note, '全量对齐 60 秒', '省电档全量对齐应为 60 秒');
+      eq(saver.scale, 2, '省电档倍率应为 2');
+
+      /* 拔电：实时档禁用，已选的实时选择临时回到标准节奏 */
+      await page.evaluate(() => {
+        window.__pbBridge.onAc = false;
+        window.__pbBridge.pollProfile = 'live';
+        window.PB.bridge.emit('collector-message', JSON.stringify({
+          t: 'hello', protocol: 1, session: 'mock-session-1', build: 'mock',
+          settings: {
+            poll: { mouse: 5, keyboard: 15, headset: 15, gamepad: 10, steam: 30 },
+            low: 20, full_alert: true, tick_interval: 30,
+            poll_profile: 'live', poll_active: 'standard', poll_scale: 1, on_ac: false
+          }
+        }));
+      });
+      const unplugged = await page.evaluate(() => ({
+        liveDisabled: document.getElementById('set-profile-live').disabled,
+        note: document.getElementById('profile-note').textContent,
+        acHidden: document.getElementById('profile-ac-note').hidden,
+        checked: document.getElementById('set-profile-live').checked
+      }));
+      eq(unplugged.liveDisabled, true, '使用电池时实时档应禁用');
+      eq(unplugged.acHidden, false, '使用电池时应提示实时档不可用');
+      eq(unplugged.checked, true, '已保存的实时选择应保留');
+      includes(unplugged.note, '暂时按标准档', '拔电后应说明暂时按标准档采集');
+      includes(unplugged.note, '鼠标 5 秒', '拔电后的实际鼠标间隔应回到 5 秒');
+    } finally {
+      await page.close();
+    }
+  });
+
   /* ============ S3. F-04 低电阈值统一 / 一次性 legacy 迁移 ============ */
   await test('S3 F-04 低电阈值：collector 唯一来源、乐观更新、ring/告警联动、一次性迁移', async () => {
     const page = await openPage('?mock&freeze&effects=css');
@@ -1456,14 +1528,14 @@ function rect(page, selector) {
   });
 
   /* ============ S5. 复审回归：mock 运行时自启状态 / 失败回滚 / mock 版本号 ============ */
-  await test('S5 复审回归：update_settings 失败回滚（不透明度/自启）+ warn toast、mock 版本 0.2.0', async () => {
+  await test('S5 复审回归：update_settings 失败回滚（不透明度/自启）+ warn toast、mock 版本 0.3.0', async () => {
     const page = await openPage('?mock&freeze&effects=css');
     try {
       await waitIntroDone(page);
-      /* P3-6：mock 版本号 0.2.0 经 app-state 落到「关于」 */
+      /* P3-6：mock 版本号经 app-state 落到「关于」 */
       await page.waitForFunction(() => {
         const n = document.getElementById('info-version');
-        return n && n.textContent.trim() === '0.2.0';
+        return n && n.textContent.trim() === '0.3.0';
       }, null, { timeout: 4000 });
       await page.evaluate(() => document.getElementById('btn-settings').click());
       await page.waitForSelector('#drawer.is-open', { timeout: 2000 });

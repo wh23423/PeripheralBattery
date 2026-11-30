@@ -505,6 +505,7 @@ class StateStore:
             now = self._clock()
             previous = self._last_clock
             self._last_clock = now
+            tick_interval = self._current_tick_interval()
             if previous is not None and now - previous > self._clock_jump_threshold:
                 # Suspend/resume (P1-10): time.monotonic() includes the sleep on
                 # Windows, so without this branch the first tick after wake sees
@@ -518,12 +519,25 @@ class StateStore:
                          now - previous, len(self._last_seen))
                 for key in self._last_seen:
                     self._last_seen[key] = now
-                if self._tick_requested or now - self._last_tick >= self._tick_interval:
+                if self._tick_requested or now - self._last_tick >= tick_interval:
                     self._emit_tick()
                 return
             self._expire(now)
-            if self._tick_requested or now - self._last_tick >= self._tick_interval:
+            if self._tick_requested or now - self._last_tick >= tick_interval:
                 self._emit_tick()
+
+    def _current_tick_interval(self) -> float:
+        """Read the effective interval every tick so a profile change (or the
+        laptop being unplugged while 'live' is selected) applies within a second
+        instead of waiting for the process to restart."""
+        try:
+            value = float(getattr(self._settings, "tick_interval", self._tick_interval) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value <= 0:
+            value = self._tick_interval or 30.0
+        self._tick_interval = value
+        return value
 
     def request_tick(self) -> None:
         with self._lock:
@@ -573,12 +587,35 @@ class StateStore:
     def settings_payload(self) -> Dict[str, Any]:
         """Settings carried by ``hello`` (F-04: thresholds live in config.json)."""
         poll = dict(self._settings.get("poll") or {})
+        requested = "standard"
+        active = "standard"
+        scale = 1.0
+        on_ac = True
+        try:
+            requested = self._settings.requested_profile()
+            active = self._settings.active_profile()
+            scale = float(self._settings.poll_scale())
+        except Exception:
+            pass
+        try:
+            from .power import ac_online
+            on_ac = bool(ac_online())
+        except Exception:
+            on_ac = True
         return {
             "poll": poll,
             "providers": list(self._providers),
             "low": int(self._settings.low),
             "full_alert": bool(self._settings.get("full_alert", True)),
+            # Effective period (saver 60 / live 15 / standard = stored value).
             "tick_interval": float(self._settings.tick_interval),
+            # F-09. ``poll`` stays the base cadence; the UI multiplies by scale.
+            # Older UIs ignore the new keys. ``poll_profile`` is the stored
+            # choice, ``poll_active`` is what is scheduling right now.
+            "poll_profile": requested,
+            "poll_active": active,
+            "poll_scale": scale,
+            "on_ac": on_ac,
         }
 
     def reset_alerts(self, key: Optional[str] = None) -> None:

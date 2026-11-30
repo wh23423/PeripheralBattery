@@ -35,8 +35,8 @@ TYPE_NAMES = {0x00: "disconnected", 0x01: "wired", 0x02: "alkaline", 0x03: "NiMH
 # connected but has not reported its battery yet
 PENDING_WINDOW = 120
 
-# how often Windows.Gaming.Input is queried (PowerShell, ~1-2 s per call)
-WGI_REFRESH = 8
+# how often Windows.Gaming.Input is queried (PowerShell, ~1-2 s per call).
+# The steady-state interval lives in wgi.refresh_seconds (8 s charging / 30 s idle).
 
 # coarse level -> (ring percentage, tooltip text). "low" maps to 20% so it
 # turns red and triggers the alert at the default threshold.
@@ -213,7 +213,7 @@ class XInputProvider(Provider):
 
     def _wgi(self, now: float, slots: frozenset):
         """Windows.Gaming.Input battery reports, cached for a few seconds."""
-        if slots != self._wgi_slots or now - self._wgi_at >= WGI_REFRESH:
+        if slots != self._wgi_slots or now - self._wgi_at >= wgi.refresh_seconds(self._wgi_res):
             diag: List[str] = []
             self._wgi_res = wgi.query(diag)
             self._wgi_at, self._wgi_slots = now, slots

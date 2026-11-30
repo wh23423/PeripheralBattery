@@ -136,6 +136,13 @@
     /* F-04：低电阈值唯一来源 = collector hello.settings.low（协议 0–100，默认 20） */
     collectorLow: LOW_DEFAULT,
     tickInterval: 30,
+    tickBase: 30,
+    /* F-09：轮询档位。pollBase 是 config.json 里的基础间隔，乘 pollScale 才是实际节奏。 */
+    pollProfile: 'standard',
+    pollActive: 'standard',
+    pollScale: 1,
+    onAc: true,
+    pollBase: { mouse: 5, keyboard: 15, headset: 15, gamepad: 10, steam: 30 },
     legacyLowPushed: false
   };
 
@@ -220,6 +227,8 @@
       'set-opacity', 'set-opacity-out', 'opacity-note',
       'set-notify-low', 'set-notify-full',
       'set-threshold', 'set-threshold-out', 'set-reduced', 'set-pinned',
+      'set-profile-saver', 'set-profile-standard', 'set-profile-live',
+      'profile-note', 'profile-ac-note',
       'info-build', 'info-protocol', 'info-version', 'info-platform', 'info-session'
     ].forEach(function (id) {
       el[id] = document.getElementById(id);
@@ -412,6 +421,7 @@
     updateAutostartUi();
     updateNotifyUi();
     updateLowThresholdUi();
+    updatePollProfileUi();
   }
 
   /* F-02 持久化：300ms 防抖后调用 update_settings({patch:{opacity}})。
@@ -1216,6 +1226,19 @@
     if (payload.tick_interval != null && Number.isFinite(Number(payload.tick_interval))) {
       state.tickInterval = Number(payload.tick_interval);
     }
+    if (typeof payload.poll_profile === 'string') state.pollProfile = payload.poll_profile;
+    if (typeof payload.poll_active === 'string') state.pollActive = payload.poll_active;
+    if (payload.poll_scale != null && Number.isFinite(Number(payload.poll_scale))) {
+      state.pollScale = Number(payload.poll_scale);
+    }
+    if (payload.on_ac != null) state.onAc = !!payload.on_ac;
+    if (payload.poll && typeof payload.poll === 'object') state.pollBase = payload.poll;
+    /* 标准档的 tick 才是 config.json 里的基数；省电/实时的 60/15 不覆盖它。 */
+    var activeProfile = state.pollActive || state.pollProfile;
+    if ((!payload.poll_active || payload.poll_active === 'standard') && state.tickInterval) {
+      state.tickBase = state.tickInterval;
+    }
+    if (activeProfile && payload.poll_profile && state.hidden) state.dirty = true;
     if (payload.low != null) {
       const raw = Number(payload.low);
       if (Number.isFinite(raw)) {
@@ -1239,6 +1262,68 @@
       state.legacyLowPushed = true;
       sendCollectorSetLow(legacyLowThreshold);
     }
+    if (payload.poll_profile && !state.hidden) updatePollProfileUi();
+  }
+
+  function formatPollSeconds(seconds) {
+    const rounded = Math.round(Number(seconds) * 10) / 10;
+    if (!Number.isFinite(rounded)) return '—';
+    const text = Math.abs(rounded - Math.round(rounded)) < 0.05
+      ? String(Math.round(rounded))
+      : rounded.toFixed(1);
+    return text + ' 秒';
+  }
+
+  /* F-09：档位说明用 collector 下发的基数 × 当前倍率，避免 UI 自己存一份间隔。 */
+  function updatePollProfileUi() {
+    if (state.hidden) return;
+    const requested = state.pollProfile || 'standard';
+    const active = state.pollActive || requested;
+    const onAc = state.onAc !== false;
+    const scale = Number(state.pollScale) || (active === 'saver' ? 2 : active === 'live' ? 0.5 : 1);
+    ['saver', 'standard', 'live'].forEach(function (name) {
+      const input = el['set-profile-' + name];
+      if (!input) return;
+      input.checked = requested === name;
+      if (name === 'live') input.disabled = !onAc;
+    });
+    const base = state.pollBase || {};
+    const pace = function (key, fallback) {
+      const raw = base[key] != null ? Number(base[key]) : fallback;
+      return formatPollSeconds(Math.max(1, raw * scale));
+    };
+    const names = { saver: '省电', standard: '标准', live: '实时' };
+    let text = (names[active] || '标准') + '：鼠标 ' + pace('mouse', 5)
+      + ' · 键盘 ' + pace('keyboard', 15)
+      + ' · 手柄 ' + pace('gamepad', 10)
+      + ' · 全量对齐 ' + formatPollSeconds(state.tickInterval || 30);
+    if (requested === 'live' && active !== 'live') {
+      text = '已选实时，当前使用电池，暂时按标准档采集。' + text;
+    }
+    if (el['profile-note'] && el['profile-note'].textContent !== text) {
+      el['profile-note'].textContent = text;
+    }
+    if (el['profile-ac-note']) el['profile-ac-note'].hidden = onAc;
+    D.pollProfile = requested;
+    D.pollActive = active;
+    D.pollScale = scale;
+    D.onAc = onAc;
+  }
+
+  function sendPollProfile(value) {
+    if (value === 'live' && state.onAc === false) {
+      if (!state.hidden) updatePollProfileUi();
+      return;
+    }
+    state.pollProfile = value;
+    state.pollActive = value;
+    state.pollScale = value === 'saver' ? 2 : value === 'live' ? 0.5 : 1;
+    if (value === 'saver') state.tickInterval = 60;
+    else if (value === 'live') state.tickInterval = 15;
+    else state.tickInterval = state.tickBase || 30;
+    bridge.call('collector_send', { line: JSON.stringify({ t: 'set', field: 'poll_profile', value: value }) });
+    if (state.hidden) state.dirty = true;
+    else updatePollProfileUi();
   }
 
   /* 乐观更新：collector 不 ack、不回滚；协议 §9 字段为 low，无 key。 */
@@ -1985,6 +2070,16 @@
       applyReducedMotion();
     });
     el['set-pinned'].addEventListener('change', function () { setPinned(el['set-pinned'].checked, true); });
+
+    /* F-09 采集组：省电 / 标准 / 实时。事实源是 collector config.json 的 poll_profile。 */
+    ['set-profile-saver', 'set-profile-standard', 'set-profile-live'].forEach(function (id) {
+      var input = el[id];
+      if (!input) return;
+      input.addEventListener('change', function () {
+        if (!input.checked) return;
+        sendPollProfile(input.value);
+      });
+    });
 
     /* 指针柔光（rAF 合并 pointermove；will-change 只在进入期间） */
     el.panel.addEventListener('pointermove', onPointerMove, { passive: true });

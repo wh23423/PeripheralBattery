@@ -172,6 +172,28 @@
           </fieldset>
 
           <fieldset class="group">
+            <legend>采集</legend>
+            <div class="group-body">
+              <div class="segment" role="radiogroup" aria-label="轮询档位">
+                <label class="segment-item">
+                  <input type="radio" name="poll-profile" id="set-profile-saver" value="saver" />
+                  <span>省电</span>
+                </label>
+                <label class="segment-item">
+                  <input type="radio" name="poll-profile" id="set-profile-standard" value="standard" checked />
+                  <span>标准</span>
+                </label>
+                <label class="segment-item">
+                  <input type="radio" name="poll-profile" id="set-profile-live" value="live" />
+                  <span>实时</span>
+                </label>
+              </div>
+              <p class="field-note" id="profile-note">标准：鼠标 5 秒 · 键盘 15 秒 · 手柄 10 秒 · 全量对齐 30 秒</p>
+              <p class="field-note" id="profile-ac-note" hidden>实时档只在接通电源时启用；使用电池时暂时按标准档采集。</p>
+            </div>
+          </fieldset>
+
+          <fieldset class="group">
             <legend>面板</legend>
             <div class="group-body">
               <label class="check">
