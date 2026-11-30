@@ -61,6 +61,9 @@
     autostartStatus: { enabled: false, osDisabled: false, path: null },
     autostartLaunch: false,
     collectorLow: 20,
+    /* F-09：浏览器 mock 的采集档位（镜像 collector config.json） */
+    pollProfile: 'standard',
+    onAc: true,
     /* 测试开关：模拟 update_settings 失败（Rust 写入失败回滚路径） */
     failUpdateSettings: false,
     /* 浏览器预览默认按「Win11 玻璃可用」模拟；降级路径由测试显式 emit app-state 触发 */
@@ -113,6 +116,16 @@
         if (cmdObj && cmdObj.t === 'set' && cmdObj.field === 'low') {
           var lowV = Math.round(Number(cmdObj.value));
           if (isFinite(lowV)) debug.collectorLow = Math.min(100, Math.max(0, lowV));
+        }
+        if (cmdObj && cmdObj.t === 'set' && cmdObj.field === 'poll_profile') {
+          var profile = cmdObj.value;
+          var known = profile === 'saver' || profile === 'standard' || profile === 'live';
+          if (known && !(profile === 'live' && debug.onAc === false)) {
+            debug.pollProfile = profile;
+            if (scenario === 'mock') {
+              setTimeout(function () { emitCollector(mockHelloEvent()); }, 0);
+            }
+          }
         }
         if (cmdObj && cmdObj.t === 'refresh' && scenario === 'mock') {
           mockSeq += 1;
@@ -185,7 +198,7 @@
       autostartLaunch: !!debug.autostartLaunch,
       platform: { windows11: root.dataset.windows11 !== 'false', build: 22631 },
       build: debug.build || 'mock',
-      version: '0.2.0'
+      version: '0.3.0'
     };
     if (typeof auto.path === 'string' && auto.path) payload.autostart.path = auto.path;
     return payload;
@@ -239,6 +252,34 @@
 
   function mockSnapshot() {
     return Array.from(mockDevices.values()).map(function (d) { return dev(d); });
+  }
+
+  function collectorSettings(extra) {
+    var profile = debug.pollProfile || 'standard';
+    var onAc = debug.onAc !== false;
+    var active = (profile === 'live' && !onAc) ? 'standard' : profile;
+    var scale = active === 'saver' ? 2 : active === 'live' ? 0.5 : 1;
+    var tick = active === 'saver' ? 60 : active === 'live' ? 15 : 30;
+    return Object.assign({
+      poll: { mouse: 5, keyboard: 15, headset: 15, gamepad: 10, steam: 30 },
+      providers: ['logitech', 'razer', 'keychron'],
+      low: debug.collectorLow == null ? 20 : debug.collectorLow,
+      full_alert: true,
+      tick_interval: tick,
+      poll_profile: profile,
+      poll_active: active,
+      poll_scale: scale,
+      on_ac: onAc
+    }, extra || {});
+  }
+
+  function mockHelloEvent(extraSettings) {
+    return {
+      t: 'hello', protocol: 1, session: mockSession, build: 'mock',
+      capabilities: ['approx', 'left_s', 'via', 'transport', 'replaces'],
+      devices: mockSnapshot(),
+      settings: collectorSettings(extraSettings)
+    };
   }
 
   function emitCollector(evt) {
@@ -324,7 +365,7 @@
         emitCollector({
           t: 'hello', protocol: 1, session: mockSession, build: 'mock', capabilities: ['approx', 'left_s', 'via', 'transport', 'replaces'],
           devices: mockSnapshot(),
-          settings: { poll: { mouse: 5, keyboard: 15, headset: 15, gamepad: 10, steam: 30 }, providers: ['logitech', 'razer', 'keychron'], low: 20, full_alert: true, tick_interval: 30 }
+          settings: collectorSettings()
         });
       }, 120);
     }, 60);
@@ -336,7 +377,7 @@
       emitCollector({
         t: 'hello', protocol: 1, session: 'demo-session-1', build: 'demo', capabilities: ['approx', 'left_s', 'via', 'transport', 'replaces'],
         devices: DEMO_DEVICES.map(function (d) { return dev(d); }),
-        settings: { poll: { mouse: 5, keyboard: 15, headset: 15, gamepad: 10, steam: 30 }, providers: ['logitech', 'razer'], low: 20, full_alert: true, tick_interval: 30 }
+        settings: collectorSettings({ providers: ['logitech', 'razer'] })
       });
       return;
     }
@@ -348,7 +389,7 @@
       emitCollector({
         t: 'hello', protocol: 1, session: mockSession, build: 'mock', capabilities: ['approx', 'left_s', 'via', 'transport', 'replaces'],
         devices: mockSnapshot(),
-        settings: { poll: { mouse: 5, keyboard: 15, headset: 15, gamepad: 10, steam: 30 }, providers: ['logitech', 'razer', 'keychron'], low: 20, full_alert: true, tick_interval: 30 }
+        settings: collectorSettings()
       });
       if (!params.has('empty')) startMockTimeline();
     }
@@ -435,7 +476,7 @@
         resetMockDevices(devices);
         debug.collectorState = { state: 'ready', pid: 4242, protocol: opts.protocol == null ? 1 : opts.protocol, session: mockSession };
         emit('collector-state', debug.collectorState);
-        emitCollector({ t: 'hello', protocol: opts.protocol == null ? 1 : opts.protocol, session: mockSession, build: opts.build || 'mock', capabilities: ['approx', 'left_s', 'via', 'transport', 'replaces'], devices: devices, settings: Object.assign({ low: 20, full_alert: true, tick_interval: 30 }, opts.settings || {}) });
+        emitCollector({ t: 'hello', protocol: opts.protocol == null ? 1 : opts.protocol, session: mockSession, build: opts.build || 'mock', capabilities: ['approx', 'left_s', 'via', 'transport', 'replaces'], devices: devices, settings: Object.assign(collectorSettings(), opts.settings || {}) });
       },
       device: function (device, replaces) { return mockDevice(device, replaces); },
       gone: function (key) {

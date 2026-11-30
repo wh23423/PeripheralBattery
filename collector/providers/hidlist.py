@@ -32,7 +32,16 @@ except ImportError:          # pragma: no cover
 _lock = threading.Lock()
 _cache: Dict[int, Tuple[FrozenSet[str], List[dict]]] = {}
 _short_at: Dict[int, float] = {}      # vid -> when a short result was last re-read
-_stats = {"hidapi": 0, "cached": 0, "skipped": 0, "short": 0}
+_stats = {"hidapi": 0, "cached": 0, "skipped": 0, "short": 0,
+          "paths_fetch": 0, "paths_cached": 0}
+
+# One cfgmgr walk serves every provider that polls in the same scheduler burst.
+# 250 ms is under the 1 s poll floor, so a plug or unplug is still visible on
+# the next due poll; it just isn't re-listed once per vendor in the same round.
+_PATH_TTL = 0.25
+_paths_lock = threading.Lock()
+_paths_at = 0.0
+_paths_value: Optional[FrozenSet[str]] = None
 
 # hidapi opens every device it lists to read its attributes, so it can return fewer entries
 # than there are interfaces for that vendor: a collection it could not open right then is
@@ -51,8 +60,9 @@ def _path_vids(path: str) -> FrozenSet[int]:
 
 
 class _GUID(ctypes.Structure):
-    _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
-                ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+    # Win32 GUID is 16 bytes. c_ulong is 8 bytes on LP64; keep the layout fixed.
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
 
 
 # GUID_DEVINTERFACE_HID {4D1E55B2-F16F-11CF-88CB-001111000030}
@@ -75,9 +85,16 @@ if sys.platform == "win32":
         _cfgmgr = None
 
 
-def interface_paths() -> Optional[FrozenSet[str]]:
-    """Paths of the present HID interfaces, lower-case, without opening any device.
-    None if the configuration manager is not available (non-Windows)."""
+def reset_path_cache() -> None:
+    """Test hook: drop the coalesced interface-list cache."""
+    global _paths_at, _paths_value
+    with _paths_lock:
+        _paths_at = 0.0
+        _paths_value = None
+
+
+def _read_interface_paths() -> Optional[FrozenSet[str]]:
+    """One cfgmgr32 walk. None if the list cannot be read."""
     if _cfgmgr is None:
         return None
     for _ in range(4):                       # the list can grow between the two calls
@@ -95,6 +112,31 @@ def interface_paths() -> Optional[FrozenSet[str]]:
         raw = ctypes.wstring_at(ctypes.addressof(buf), size.value)
         return frozenset(p.lower() for p in raw.split("\0") if p)
     return None
+
+
+def interface_paths() -> Optional[FrozenSet[str]]:
+    """Paths of the present HID interfaces, lower-case, without opening any device.
+
+    None if the configuration manager is not available (non-Windows). Repeated
+    calls inside ``_PATH_TTL`` share one walk: a poll round asks once per
+    vendor, and those used to each pay a full device-interface listing.
+    """
+    global _paths_at, _paths_value
+    if _cfgmgr is None:
+        return None
+    now = time.monotonic()
+    with _paths_lock:
+        if _paths_value is not None and now - _paths_at < _PATH_TTL:
+            _stats["paths_cached"] += 1
+            return _paths_value
+    fresh = _read_interface_paths()
+    if fresh is None:
+        return None
+    with _paths_lock:
+        _paths_value = fresh
+        _paths_at = now
+        _stats["paths_fetch"] += 1
+        return fresh
 
 
 def vendor_present(paths: FrozenSet[str], vid: int) -> bool:

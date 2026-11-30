@@ -2,7 +2,8 @@
 
 **[下载安装包](https://github.com/wh23423/PeripheralBattery/releases/latest)** · MIT License
 
-> 当前版本 **v0.2.0**（设置抽屉 / 开机静默启动 / 面板不透明度 / 低电与充满系统通知 / 低电阈值统一到采集器，见 §9 与 [Release Notes](docs/release-notes-v0.2.0.md)）。
+> 当前版本 **v0.3.0**（轮询档位 / 进程内蓝牙采集 / HID 与手柄查询降频，见 §10 与 [Release Notes](docs/release-notes-v0.3.0.md)）。
+> v0.2.0 的设置抽屉、开机静默启动、面板不透明度、系统通知与低电阈值仍见 §9 与 [v0.2.0 Release Notes](docs/release-notes-v0.2.0.md)。
 
 Windows 托盘常驻的外设电量面板：鼠标 / 键盘 / 耳机 / 手柄，覆盖 2.4G 接收器、USB、蓝牙三条链路。
 外观为液态玻璃浮动面板（720×380 DIP 窗口 = 面板尺寸 / 12px 圆角，acrylic 只铺满面板）。
@@ -296,7 +297,7 @@ PyInstaller onedir collector 独立运行；NSIS 安装包（**8.92 MiB**，13:1
 
 - **P7 风险**：隐藏 5 分钟 RSS 226.4→247.7MB（+21.3MB，主要来自常驻 PowerShell watcher）；24h 常驻/每小时采样未跑，不能判定 P7 达标。
 - **P4 启动峰值**：隐藏后前 ~20s（TrySuspend 生效前）进程树峰值 449.3MB，超过 320MB；稳态 247.7MB 达标。若指标按“任意时刻”统计则不达标。
-- **蓝牙连接检测延迟**：常驻 PowerShell watcher 轮询已从上游 2s 降到 **30s**（P2 0.318%），代价是“设备连接/断开”最多延迟 30s 才反映到托盘；初始快照与连接后的 +3/+8/+15s 快照不受影响。可用 `PB_BT_WATCH_MS` / `config.json:bt_watch_ms` 调回更灵敏的值（2s 时 P2 会回到 0.6%+）。彻底方案仍是 §3.4 的 `CfgMgr32 CM_Get_DevNode_PropertyW` 直读 + WGI 常驻 helper。
+- **蓝牙连接检测延迟**：连接/断开检查仍是 **30s** 一拍（v0.2 把上游 2s 降到 30s 后，P2 为 0.318%）。初始快照、冷启动 +3/+8/+15/+30s、连接变化后的 +0/+3/+8/+15s 不受影响。v0.3.0 在 cfgmgr32 与 WinRT 都能加载时改走进程内采集，不再为这条节奏常驻 PowerShell（v0.2 隐藏态实测该进程约 125 MB RSS）；任一加载失败则自动回到原来的 PowerShell watcher，行为与 v0.2 相同。`PB_BT_BACKEND=powershell|native|auto` 可强制。`PB_BT_WATCH_MS` / `config.json:bt_watch_ms` 仍可把检测拍调回更灵敏的值（2s 时 P2 会回到 0.6%+）。进程内路径尚未在本仓库的 Windows 机器上复测内存。
 - **P6 非精确**：未从真实托盘点击打点到 first-paint，仅有 click→shown 17ms + 预渲染证据。
 - **真实设备适配**：本机仅一台可读蓝牙设备（FlyDigi BS2 PRO）；30 个 provider 的 serial/mac/unit 解析、WGI 路径、P9 24h 未真机验证。
 - **电源事件**：suspend/resume 的 `new_session` 协议已备好，未接 `WM_POWERBROADCAST`；offline 告警未实现。
@@ -334,7 +335,7 @@ Rust 解析后会回写该环境变量，collector sidecar 继承同一目录）
 ```
 %APPDATA%\PeripheralBattery\          # 用户数据（卸载默认保留）
   app.json             # 外壳配置（schema/opacity/autostart/notify_*、pinned），Rust 写
-  config.json          # 采集层配置（low/full_alert/tick_interval 等），collector 独占
+  config.json          # 采集层配置（low/full_alert/tick_interval/poll/poll_profile 等），collector 独占
   aliases.json         # 稳定 key 映射 + 迁移历史
   history.json         # 剩余时间历史样本
   logs\app.log         # Rust 外壳日志（5×2MB 轮转，含 build=/data_dir=）
@@ -350,7 +351,7 @@ Rust 解析后会回写该环境变量，collector sidecar 继承同一目录）
 
 - 数据/日志：`PB_DATA_DIR`（数据目录覆盖，默认 `%APPDATA%\PeripheralBattery`；Rust 回写后 collector 继承）、`PB_LOG_LEVEL`（debug/info/warn/error）、`PB_PROJECT_ROOT`（开发时定位项目根目录）
 - **排障逃生口**：`PB_SKIP_WEBVIEW2_CHECK=1`（跳过启动时 WebView2 预检）、`PB_DISABLE_ACRYLIC=1`（强制关闭 acrylic，前端走 CSS 实底降级）、`PB_DISABLE_WEBVIEW2_HARDENING=1`（跳过右键菜单/浏览器加速键加固）、`PB_DISABLE_VD=1`（跳过虚拟桌面处理）、`PB_COLLECTOR_RESTART_MAX=<n>`（collector 异常退出自动重启上限，默认 5，0 = 禁用）
-- 开发/验收：`PB_SHOW_ON_START`、`PB_HIDE_AFTER_MS`、`PB_QUIT_AFTER_MS`、`PB_COLLECTOR`、`PB_PYTHON`、`PB_SINGLE_INSTANCE_NAME`、`PB_FPS_PROBE`（rAF 采样）、`PB_BT_WATCH_MS`（蓝牙连接检测间隔，collector 用，默认 30000）
+- 开发/验收：`PB_SHOW_ON_START`、`PB_HIDE_AFTER_MS`、`PB_QUIT_AFTER_MS`、`PB_COLLECTOR`、`PB_PYTHON`、`PB_SINGLE_INSTANCE_NAME`、`PB_FPS_PROBE`（rAF 采样）、`PB_BT_WATCH_MS`（蓝牙连接检测间隔，collector 用，默认 30000）、`PB_BT_BACKEND`（`auto` / `native` / `powershell`，默认 `auto`）、`PB_ON_AC`（`0`/`1`，覆盖电源探测，测试实时档门控）
 - 仅 debug 构建：`PB_TEST_*` 验收注入钩子（如 `PB_TEST_TRAY_ACTION`、`PB_TEST_TRAY_CLICK`；release 不编译/不生效）
 - 构建/签名：`PB_BUILD_SHA` / `PB_BUILD`（无 `.git` 时注入构建号）、`PB_SIGN_THUMBPRINT`、`PB_SIGN_CERT_PATH`、`PB_SIGN_CERT_PASSWORD`、`PB_SIGN_TIMESTAMP_URL`
 
@@ -415,5 +416,29 @@ acrylic 不可用（Win10、系统透明效果关闭、远程桌面、`PB_DISABL
 - 升级：v0.1.2 直接覆盖安装；安装目录 / 卸载注册表键 / 数据目录不变，`app.json` schema=2 自动迁移。
 - 回滚到 v0.1.2：旧版忽略 `app.json` 新字段；若已开启开机自启，需先卸载 v0.2.0（或手动删除 `Run` 与
   `StartupApproved\Run\PeripheralBattery`）再装旧版，否则系统仍会静默启动。
+
+## 10. v0.3.0 采集档位与常驻开销（2026-11）
+
+v0.3.0 不改产品形态：仍是托盘常驻的外设电量面板，协议仍是 1。这一版做的是采集侧的档位和三处实际在烧 CPU / 内存的路径。版本号 0.3.0（`tauri.conf.json` / `Cargo.toml` / `package.json` 一致），Release Notes 见 [docs/release-notes-v0.3.0.md](docs/release-notes-v0.3.0.md)。
+
+| 改动 | 用户可见变化 | 依据 |
+|---|---|---|
+| F-09 轮询档位 | 设置抽屉新增「采集」：省电 / 标准 / 实时。省电把外设轮询间隔翻倍、全量对齐 60 秒；实时减半、全量对齐 15 秒，且只在接通电源时可选 | FEATURE_PLAN §14。`poll` 表仍是基数，档位只在读取时乘倍率，旧版 collector 忽略 `poll_profile` 即回到标准节奏 |
+| 进程内蓝牙 | cfgmgr32 + WinRT 都可用时不再常驻 PowerShell；失败自动回退 | v0.2 隐藏态进程树约 247.7 MB，其中 PowerShell watcher 约 125.5 MB RSS，也是 P2 CPU 的主要来源。节奏与当时打过补丁的脚本相同，所以检测延迟不变 |
+| HID 接口列表 | 同一轮询里每个厂商不再各走一遍 cfgmgr32 | `hid.enumerate()` 会打开每只 HID 设备；`interface_paths()` 原先每个厂商各列一次。0.25 秒内复用同一次结果（短于 1 秒轮询下限） |
+| 手柄 WGI | 已读到且未在充电的手柄，PowerShell 查询从 8 秒放宽到 30 秒 | 脚本注释：每次调用约 1–2 秒。充电中、或还没有报告时仍是 8 秒，避免把“开始充电”藏半分钟 |
+
+调度器仍是 1 Hz（`tick_hz`，也就是 `stat.timers_per_s`）。档位改变的是各 provider 的到期间隔，不是把调度器叫得更勤。省电档因此减少 HID / PowerShell 唤醒；实时档在接通电源时加密。
+
+`config.json` 新增 `poll_profile`（`saver` / `standard` / `live`，默认 `standard`）。已有的 `poll`、`tick_interval`、重命名和隐藏列表原样保留。拔掉电源时，已经选中的实时档不会被改写成标准档，只是暂时按标准档采集；重新接通后恢复。
+
+### 10.1 这一版没有做
+
+- F-05 重命名/隐藏界面、F-06 记住窗口位置、F-07 通知点击、F-08 托盘菜单、F-10 主题与诊断导出、F-11 托盘低电点、F-12 露头面板。
+- `WM_POWERBROADCAST` 睡眠/唤醒、应用内更新器。
+- 用进程内 WinRT 替换 WGI 的 PowerShell（只是把已连接且未充电的查询从 8 秒放到 30 秒）。
+- 在 Windows 上复测隐藏态内存，以及 24 小时常驻。进程内蓝牙的内存收益是按 v0.2 的 125 MB 测量推出来的，本环境是 Linux，跑不了 cfgmgr32 / WebView2。
+
+GitHub Actions（`.github/workflows/collector.yml`）在 Ubuntu 上跑 `pytest tests/collector`。UI 冒烟仍是 `node tools/ui_smoke.js`（需要本机 Playwright Chromium）。`cargo test` 需要 rustc ≥ 1.90，本仓库的 `rust-version` 没有降低。
 
 

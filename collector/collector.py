@@ -6,10 +6,11 @@ into the complete-snapshot StateStore. Providers keep their own TTL cadence
 (BUILD_PLAN §3.3); "gone" is never decided here, only by StateStore's global
 tick from ``last_seen``.
 
-The Bluetooth provider is special: on Windows it runs as one long-lived
-PowerShell watcher (event driven, BUILD_PLAN §3.4) and its snapshots go into the
-Store ungated; if the watcher cannot start, a one-shot poll every 60 s is the
-fallback.
+The Bluetooth provider is special: it is event-driven (BUILD_PLAN §3.4) and its
+snapshots go into the Store ungated. The default backend is in-process
+(cfgmgr32 + WinRT, no resident PowerShell); ``PB_BT_BACKEND=powershell`` keeps
+the upstream watcher. If the watcher cannot start, a one-shot poll every 60 s
+is the fallback.
 """
 from __future__ import annotations
 
@@ -137,16 +138,24 @@ class BluetoothMonitor(threading.Thread):
         self.watcher_alive = False
         self.snapshots = 0
         self.fallback_polls = 0
+        self.backend = "starting"
         self._watcher: Any = None
 
     def run(self) -> None:
         try:
-            from .providers.bluetooth import BluetoothWatcher
-            self._watcher = BluetoothWatcher(self.provider, self._update).start()
-            self.watcher_alive = True
+            from .btengine import start_bluetooth_watcher
+            from . import btconfig
+            self._watcher = start_bluetooth_watcher(
+                self.provider, self._update, btconfig.applied_ms())
+            self.backend = getattr(self._watcher, "backend", "powershell")
+            self.watcher_alive = bool(self._watcher.running())
         except Exception:
             log.exception("bluetooth watcher could not start")
+            self.backend = "failed"
             self.watcher_alive = False
+            return
+        if not self.watcher_alive:
+            self.backend = getattr(self._watcher, "backend", "failed")
             return
         # Wait for shutdown (or for the collector to notice a failed watcher and
         # flip to the scheduler-driven fallback). No periodic work here.
@@ -337,11 +346,30 @@ class Collector:
 
     def _interval_after_poll(self, task: ProviderTask, devices: List[DeviceStatus]) -> float:
         interval = self._interval_for_name(task.name)
+        scale = self.settings.poll_scale()
         if task.name == "steam" and devices:
-            interval = min(interval, 8.0)      # Steam: 8 s while a controller is there
+            # 8 s while a controller is present, scaled with the profile so a
+            # saver-mode TTL still covers the gap.
+            interval = min(interval, max(1.0, 8.0 * scale))
         if getattr(task.provider, "pending", False):
-            interval = min(interval, 3.0)      # provider asks for a fast re-check
+            interval = min(interval, max(1.0, 3.0 * scale))
         return max(1.0, interval)
+
+    def retarget_poll_schedule(self) -> None:
+        """Apply a profile change without waiting for each provider to finish.
+
+        Due times are rebuilt from now, so saver stops the fast cadence on the
+        next scheduler wake and live does not keep the old 5 s mouse slot.
+        """
+        now = self.clock()
+        with self._lock:
+            for task in self.tasks.values():
+                task.interval = self._interval_for_name(task.name)
+                if not task.in_flight:
+                    task.next_due = now + task.interval
+        log.info("poll schedule retargeted profile=%s active=%s scale=%s tick=%s",
+                 self.settings.requested_profile(), self.settings.active_profile(),
+                 self.settings.poll_scale(), self.settings.tick_interval)
 
     def _scheduler_loop(self) -> None:
         while not self._stop.is_set():
@@ -367,6 +395,7 @@ class Collector:
 
     def _scheduler_wake(self) -> None:
         self._reap_stuck_tasks()
+        self._follow_power_profile()
         with self._lock:
             now = self.clock()
             due: List[ProviderTask] = []
@@ -422,6 +451,22 @@ class Collector:
             self.state.force_merge()
             with self._lock:
                 self._round_active = False
+
+    def _follow_power_profile(self) -> None:
+        """Drop live→standard when the laptop leaves AC, and restore it later.
+
+        The first observation does not retarget: tasks are already due for the
+        opening round, and pushing ``next_due`` out here would skip it.
+        """
+        try:
+            active = self.settings.active_profile()
+        except Exception:
+            return
+        previous = getattr(self, "_active_profile", None)
+        self._active_profile = active
+        if previous is not None and previous != active:
+            log.info("poll profile %s -> %s (power or settings)", previous, active)
+            self.retarget_poll_schedule()
 
     def _reap_stuck_tasks(self) -> None:
         """Watchdog (audit P2-4): a poll that never returns must not freeze a device.
@@ -589,6 +634,7 @@ class Collector:
                 "snapshots": monitor.snapshots,
                 "fallback_polls": monitor.fallback_polls,
                 "watch_ms": self._bt_watch_ms,
+                "backend": getattr(monitor, "backend", "unknown"),
             }
         return payload
 
@@ -639,6 +685,8 @@ class Collector:
             if key_ok and isinstance(field, str):
                 key_arg = key if isinstance(key, str) else ""
                 if self.settings.apply_set(key_arg, field, msg.get("value")):
+                    if field == "poll_profile":
+                        self.retarget_poll_schedule()
                     self.state.refresh_from_settings()
                     self.state.on_tick()
                 else:

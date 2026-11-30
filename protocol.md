@@ -28,15 +28,24 @@ collector.exe (Python, stdio NDJSON)  ⇄  app.exe (Tauri/Rust)  ⇄  WebView2 (
  "devices":[Device, ...],
  "settings":{"poll":{"mouse":5,"keyboard":15,"headset":15,"gamepad":10,"steam":30},
              "providers":["logitech","razer",...],
-             "low":20,"full_alert":true,"tick_interval":30.0}}
+             "low":20,"full_alert":true,"tick_interval":30.0,
+             "poll_profile":"standard","poll_active":"standard",
+             "poll_scale":1.0,"on_ac":true}}
 // capabilities 只列可选能力；replaces / stat / session 是 protocol 1 的必备语义，不列入。
-// settings 中 `low` / `full_alert` / `tick_interval` 是 F-04 新增的附加字段
+// settings 中 `low` / `full_alert` / `tick_interval` 是 F-04 新增的附加字段，
+// `poll_profile` / `poll_active` / `poll_scale` / `on_ac` 是 F-09（v0.3.0）附加字段
 // （protocol 仍为 1，老 UI 忽略即可）：
-//   poll          {category: 秒}   各类别轮询间隔
+//   poll          {category: 秒}   各类别**基础**轮询间隔（不随档位改写）
 //   providers     [string]         实际启用的 provider
 //   low           int 0..100       低电告警阈值（%），来自 collector 的 config.json，默认 20
 //   full_alert    bool             充满通知开关，默认 true
-//   tick_interval number           全量 tick 间隔（秒），默认 30.0
+//   tick_interval number           **当前生效**的全量 tick 间隔（秒）。
+//                                  标准档 = config.json 里的值（默认 30）；
+//                                  省电档固定 60；实时档固定 15
+//   poll_profile  "saver"|"standard"|"live"   用户选择，写入 config.json，默认 standard
+//   poll_active   同上                        实际排程的档。live 在电池上变成 standard
+//   poll_scale    number           1 / 2 / 0.5，UI 用它乘 poll 里的基数
+//   on_ac         bool             当前是否接通电源（PB_ON_AC 可覆盖；非 Windows 默认 true）
 
 // 设备新增 / 更新（按 key upsert）
 {"t":"device","session":S,"seq":12,"device":Device,"replaces":"旧key"}
@@ -104,6 +113,7 @@ UI 必须处理 `level === null`：空心环 + `approx || "未知"`，**不得**
 {"t":"set","key":"...","field":"hidden","value":true}       // 隐藏设备
 {"t":"set","field":"low","value":25}                        // 低电阈值 0..100（全局，无需 key）
 {"t":"set","field":"full_alert","value":true}               // 充满提醒开关（全局，无需 key）
+{"t":"set","field":"poll_profile","value":"saver"}          // 轮询档位 saver|standard|live（全局，无需 key）
 {"t":"get","what":"snapshot"}                 // 立即回 tick
 ```
 
@@ -111,10 +121,11 @@ UI 必须处理 `level === null`：空心环 + `approx || "未知"`，**不得**
 
 - `low` 只接受 int 0..100（含 0 和 100）；`full_alert` 只接受 bool；`name` 只接受字符串（空串 = 清除重命名），`hidden` 只接受 bool。
   非法值（越界、类型不符、缺 value）整条命令忽略，**不落盘**，collector 继续运行。
-- 全局字段 `low` / `full_alert` 与设备无关，可省略 `key`（也接受空字符串）；`name` / `hidden` 必须带设备稳定 key（见 §3）。
-- 成功后立即原子写 `config.json`，并触发一次 `refresh_from_settings()` + 全量 `tick`，UI 无需再发 `get`。
-- UI 实际发送形状：`{"t":"set","field":"low","value":25}`、`{"t":"set","field":"full_alert","value":true}`（均无 `key`；全量设置字段见 `hello.settings`）。`low` 变化**即时生效**：写盘后立刻 `refresh_from_settings()` + `tick`，下一次告警判定即用新阈值。
-- `tick_interval` 当前**只读**：仅经 `hello.settings` 下发，不接受 `set` 写入（发送会被忽略且不落盘）。
+- 全局字段 `low` / `full_alert` / `poll_profile` 与设备无关，可省略 `key`（也接受空字符串）；`name` / `hidden` 必须带设备稳定 key（见 §3）。
+- 成功后立即原子写 `config.json`，并触发一次 `refresh_from_settings()` + 全量 `tick`，UI 无需再发 `get`。`poll_profile` 成功时还会立刻按新倍率重排各 provider 的下一次到期时间。
+- UI 实际发送形状：`{"t":"set","field":"low","value":25}`、`{"t":"set","field":"full_alert","value":true}`、`{"t":"set","field":"poll_profile","value":"saver"}`（均无 `key`；全量设置字段见 `hello.settings`）。`low` 变化**即时生效**：写盘后立刻 `refresh_from_settings()` + `tick`，下一次告警判定即用新阈值。
+- `poll_profile` 只接受 `"saver"` / `"standard"` / `"live"`。`"live"` 在未接通电源时整条拒绝、不落盘（已保存的 `"live"` 不会被改回 `"standard"`，只是 `poll_active` 临时变成 `standard`，重新接通电源后恢复）。档位不改写 `poll` 表：省电把读到的间隔 ×2、实时 ×0.5（下限 1 秒）。
+- `tick_interval` 当前**只读**：仅经 `hello.settings` 下发，不接受 `set` 写入（发送会被忽略且不落盘）。省电/实时档下发的是生效值 60 / 15，不是把 config.json 里的基数改掉。
 - 未知 `field` 忽略且不落盘。`protocol` 仍为 1：只加字段/命令形状，不改既有语义。
 
 App 保证：启动时先把上一轮残留 collector 杀干净；退出/更新前先发 `shutdown` 并确认进程退出。
@@ -158,7 +169,7 @@ key = provider ":" vid ":" pid ":" (serial | mac | unit_id | "u" + stable_ordina
               "path":"\"C:\\Users\\<u>\\AppData\\Local\\PeripheralBattery\\peripheral-battery.exe\" --autostart"},
  "autostartLaunch":false,
  "platform":{"windows11":true,"build":22631},
- "build":"<git-sha|unknown>","version":"0.2.0"}
+ "build":"<git-sha|unknown>","version":"0.3.0"}
 ```
 
 - `acrylic`：WebView2 透明效果可用时为 true；远程会话 / 用户关闭透明 / `PB_DISABLE_ACRYLIC=1` 时为 false，前端应把面板底色调实（`html[data-acrylic="off"]`），不得假定透明一定可用。
@@ -198,7 +209,7 @@ key = provider ":" vid ":" pid ":" (serial | mac | unit_id | "u" + stable_ordina
 | 归属 | 存储 | 字段 | 唯一读写方 |
 |---|---|---|---|
 | 外壳 / 进程层 | `%APPDATA%\PeripheralBattery\app.json`（schema 2） | `pinned` / `opacity` / `autostart` / `notifyLow` / `notifyFull` | Rust；前端经 `update_settings` / `get_settings` / `app-state` 间接读写 |
-| 采集层 | 数据目录 `config.json`（运行时 `%APPDATA%\PeripheralBattery\config.json`，见 §6） | `low` / `full_alert` / `tick_interval` / `poll` / `providers` | collector；经 `hello.settings` 下发、`set` 命令写入 |
+| 采集层 | 数据目录 `config.json`（运行时 `%APPDATA%\PeripheralBattery\config.json`，见 §6） | `low` / `full_alert` / `tick_interval` / `poll` / `poll_profile` / `providers` | collector；经 `hello.settings` 下发、`set` 命令写入 |
 | 前端本地 | `localStorage` | 仅 `reducedMotion` | 前端 |
 
 - 前端不得在 `localStorage` 再存一份 `low` / `full_alert` / `opacity` 等设置（避免影子语义）。旧 `pb.settings.v1` 里的 `lowThreshold` 只在启动时做一次性迁移：**仅当收到 `hello`、`hello.settings.low === 20`、旧键存在且值不等于 15** 时，转成 `{"t":"set","field":"low","value":<旧值>}` 发给 collector，随后删除该键；其余情况直接忽略并删除。
@@ -221,7 +232,7 @@ key = provider ":" vid ":" pid ":" (serial | mac | unit_id | "u" + stable_ordina
 ```
 %APPDATA%\PeripheralBattery\           # 数据目录；PB_DATA_DIR 可覆盖
   app.json                # 外壳/进程层配置（schema 2：pinned/opacity/autostart/notify*），Rust 写
-  config.json             # 采集层配置（low/full_alert/tick_interval/poll/providers…），collector 写
+  config.json             # 采集层配置（low/full_alert/tick_interval/poll/poll_profile/providers…），collector 写
   collector.pid.json      # sidecar 归属记录（Rust 写，残留清理用）
   aliases.json            # 稳定 key 映射 + 迁移历史（collector 写）
   history.json            # 剩余时间模型（collector 写）

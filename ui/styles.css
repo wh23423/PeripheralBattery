@@ -1410,6 +1410,55 @@ h1 {
 
 .group-body .field { margin: 0; }
 
+/* F-09：省电 / 标准 / 实时。原生 radio，视觉是一段分段控件。 */
+.segment {
+  display: flex;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.segment-item {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--t2);
+  cursor: pointer;
+}
+
+.segment-item input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+
+.segment-item:has(input:checked) {
+  background: rgba(61, 220, 151, 0.28);
+  color: rgba(255, 255, 255, 0.95);
+}
+
+.segment-item:has(input:disabled) {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.segment-item:has(input:focus-visible) {
+  outline: 2px solid rgba(169, 204, 255, 0.9);
+  outline-offset: 1px;
+}
+
 .drawer-sep {
   height: 1px;
   background: rgba(255, 255, 255, 0.12);

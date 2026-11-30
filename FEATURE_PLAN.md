@@ -655,6 +655,8 @@ linear-gradient(155deg,
 - 写 collector `set`（需扩展白名单，与 F-04 同一批）；设置抽屉显示“当前刷新间隔”；
 - 验收：切换后 `stat.timers_per_s` 与 CPU 有对应变化；重启保留；pytest 校验 `LIMITS` 边界。
 
+**v0.3.0 状态**：已实现（README §10）。倍率在读取间隔时相乘，`config.json` 的 `poll` 与 `tick_interval` 基数不改写，以便回滚。`stat.timers_per_s` 仍是调度器唤醒率（保持 1 Hz）；CPU 变化来自 provider 轮询频率。电池上拒绝把档位设成 `live`；已经存成 `live` 的配置在拔电后 `poll_active` 临时变为 `standard`，重新接通电源后恢复，不改写磁盘。
+
 ---
 
 ## 15. F-10 主题/高对比与诊断导出（P2，2.5 人日）

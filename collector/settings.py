@@ -18,6 +18,8 @@ import tempfile
 import threading
 from typing import Any, Dict, Iterable, List, Optional
 
+from .power import ac_online
+
 APP_NAME = "PeripheralBattery"
 CONFIG_NAME = "config.json"
 ALIASES_NAME = "aliases.json"
@@ -86,8 +88,19 @@ PROVIDER_ORDER = (
     "logitech_centurion", "hyperx_cloud3s", "nzxt", "steam", "bluetooth",
 )
 
+# F-09. Scale is applied when the interval is read, not written into ``poll``,
+# so switching back to standard restores the stored cadence and an older
+# collector that does not know ``poll_profile`` keeps the base intervals.
+# saver: half the wake-ups (tick 60 s). live: twice the wake-ups (tick 15 s),
+# and only while the machine is on AC — on battery the effective profile is
+# standard and the stored choice is kept for when power returns.
+PROFILE_SCALE = {"saver": 2.0, "standard": 1.0, "live": 0.5}
+PROFILE_TICK = {"saver": 60.0, "live": 15.0}
+PROFILE_NAMES = frozenset(PROFILE_SCALE)
+
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "poll": dict(DEFAULT_POLL),
+    "poll_profile": "standard",
     "providers": None,        # None = every provider; a list = only those
     "bluetooth": True,
     "low": 20,                # low battery threshold, %
@@ -115,7 +128,7 @@ LIMITS = {"low": (0, 100), "tick_interval": (1.0, 3600.0),
 # Fields the ``set`` command may rewrite without a device key (F-04).  The
 # settings drawer sends ``{"t":"set","field":"low","value":25}``; these values
 # are global, so the ``key`` argument is irrelevant for them.
-GLOBAL_SET_FIELDS = frozenset({"low", "full_alert"})
+GLOBAL_SET_FIELDS = frozenset({"low", "full_alert", "poll_profile"})
 
 
 def _env_data_dir() -> str:
@@ -151,6 +164,8 @@ def _valid(key: str, value: Any) -> bool:
             isinstance(k, str) and isinstance(v, str) for k, v in value.items())
     if key == "hidden":
         return isinstance(value, list) and all(isinstance(v, str) for v in value)
+    if key == "poll_profile":
+        return isinstance(value, str) and value in PROFILE_NAMES
     return isinstance(value, type(default))
 
 
@@ -239,8 +254,31 @@ class Settings:
         return True
 
     # ------------------------------------------------------------ convenience
+    def requested_profile(self) -> str:
+        value = self.get("poll_profile", "standard")
+        return value if value in PROFILE_NAMES else "standard"
+
+    def active_profile(self) -> str:
+        """Profile actually scheduling polls. ``live`` falls back while on battery."""
+        requested = self.requested_profile()
+        if requested == "live" and not ac_online():
+            return "standard"
+        return requested
+
+    def poll_scale(self) -> float:
+        return float(PROFILE_SCALE[self.active_profile()])
+
+    def scaled(self, seconds: float) -> float:
+        """Apply the active profile, never faster than one poll per second."""
+        return max(1.0, float(seconds) * self.poll_scale())
+
     @property
     def tick_interval(self) -> float:
+        """Effective full-alignment period. Saver/live override the stored value;
+        standard keeps whatever ``config.json`` has (default 30 s)."""
+        override = PROFILE_TICK.get(self.active_profile())
+        if override is not None:
+            return float(override)
         return float(self.get("tick_interval", 30.0))
 
     @property
@@ -263,9 +301,15 @@ class Settings:
         return (PROVIDER_CATEGORY.get(provider, "headset"),)
 
     def provider_interval(self, provider: str) -> float:
-        """Poll cadence for a provider, in seconds (Steam: 8 s while present)."""
+        """Poll cadence for a provider, in seconds, after the active profile scale.
+
+        The Steam-present 8 s cap and the provider ``pending`` cap are applied
+        by the scheduler on top of this (also scaled), because they depend on
+        the last poll result rather than the category table.
+        """
         intervals = [self.poll_seconds(c) for c in self.categories(provider)]
-        return max(min(intervals) if intervals else 15.0, 1.0)
+        base = max(min(intervals) if intervals else 15.0, 1.0)
+        return self.scaled(base)
 
     def ttl_for(self, provider: str) -> float:
         """How long a device may stay unseen before the global tick calls it gone.
@@ -275,15 +319,15 @@ class Settings:
         max(2 * TTL, 10 s) as the actual deadline (§4.2).
         """
         if provider == "steam":
-            return 30.0
+            return self.scaled(30.0)
         if provider == "bluetooth":
-            return 15.0
+            return self.scaled(15.0)
         return self.provider_interval(provider)
 
     def ttl_for_devices(self, provider: str, devices: Iterable[Any]) -> float:
         """Per provider, but Steam's TTL drops to 8 s while a controller is present."""
         if provider == "steam" and any(getattr(d, "online", True) for d in devices):
-            return 8.0
+            return self.scaled(8.0)
         return self.ttl_for(provider)
 
     def is_enabled(self, provider: str) -> bool:
@@ -325,7 +369,14 @@ class Settings:
         Global fields (``GLOBAL_SET_FIELDS``) ignore *key* so the UI can send
         the command without one; per-device fields still need a stable key.
         """
-        if isinstance(field, str) and field in GLOBAL_SET_FIELDS:
+        if field == "poll_profile":
+            # ``set`` checks the name; the AC gate is separate so a stored
+            # "live" can be kept and merely stop being the active profile.
+            if value == "live" and not ac_online():
+                return False
+            if not self.set("poll_profile", value):
+                return False
+        elif isinstance(field, str) and field in GLOBAL_SET_FIELDS:
             if not self.set(field, value):
                 return False
         elif field == "name":

@@ -52,6 +52,28 @@ try {
 }
 """
 
+# PowerShell startup is the expensive part of a WGI read (~1-2 s and a short
+# memory spike). While a report is already in hand and the pad is not charging,
+# 30 s is enough for a tray; charging (and "no report yet") keep the old 8 s.
+WGI_REFRESH_BUSY = 8.0
+WGI_REFRESH_STEADY = 30.0
+
+
+def refresh_seconds(previous: Optional[List["WgiController"]]) -> float:
+    """How long the last Windows.Gaming.Input result may be reused.
+
+    ``None`` or an empty result keeps the historical 8 s cadence: the first
+    read, and a controller XInput sees but WGI has not described yet, should
+    not wait half a minute. A discharging/idle report is stable enough for 30 s,
+    which is about four times fewer PowerShell processes while a pad is in use.
+    """
+    if not previous:
+        return WGI_REFRESH_BUSY
+    if any(ctrl.charging for ctrl in previous):
+        return WGI_REFRESH_BUSY
+    return WGI_REFRESH_STEADY
+
+
 # generic names Windows gives most Xbox-protocol controllers; a better name is
 # derived from the hardware vendor id instead
 GENERIC_NAMES = {"", "xbox controller", "xbox one controller", "controller (xbox one for windows)",
